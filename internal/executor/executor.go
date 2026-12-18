@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -72,17 +73,26 @@ func TagsMatch(actionTags, serverTags []string) bool {
 	return false
 }
 
+// killGrace is how long a cancelled command's process group gets between
+// SIGTERM and SIGKILL.
+const killGrace = 5 * time.Second
+
 type Runner struct {
-	cfg    atomic.Pointer[config.Config]
-	db     *db.DB
-	mu     sync.Mutex
-	active map[string]int
-	paused bool
-	wg     sync.WaitGroup
+	cfg     atomic.Pointer[config.Config]
+	db      *db.DB
+	mu      sync.Mutex
+	active  map[string]int
+	paused  bool
+	closing bool
+	wg      sync.WaitGroup
+	// abortCtx is cancelled by Abort to stop every in-flight command.
+	abortCtx context.Context
+	abort    context.CancelFunc
 }
 
 func NewRunner(cfg *config.Config, d *db.DB) *Runner {
 	r := &Runner{db: d, active: make(map[string]int)}
+	r.abortCtx, r.abort = context.WithCancel(context.Background())
 	r.cfg.Store(cfg)
 	return r
 }
@@ -105,11 +115,28 @@ func (r *Runner) Pause() {
 	r.paused = true
 }
 
-// Resume accepts new runs again.
+// Resume accepts new runs again. It has no effect once Close was called.
 func (r *Runner) Resume() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.paused = false
+	if !r.closing {
+		r.paused = false
+	}
+}
+
+// Close permanently rejects new runs, for shutdown. In-flight runs keep
+// going; wait for them with WaitIdle or stop them with Abort.
+func (r *Runner) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paused = true
+	r.closing = true
+}
+
+// Abort stops every in-flight command (SIGTERM to its process group, then
+// SIGKILL after a grace period). Their runs are recorded as INTERRUPTED.
+func (r *Runner) Abort() {
+	r.abort()
 }
 
 // WaitIdle blocks until all in-flight runs have settled. It must be called
@@ -213,6 +240,9 @@ func (r *Runner) acquire(actionID string, limit int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.closing {
+		return fmt.Errorf("%w: %s", ErrShuttingDown, actionID)
+	}
 	if r.paused {
 		return fmt.Errorf("%w: %s", ErrPaused, actionID)
 	}
@@ -249,6 +279,8 @@ type RunResult struct {
 var ErrConcurrencyLimitReached = errors.New("action concurrency limit reached")
 
 var ErrPaused = errors.New("server is paused for reload, try again later")
+
+var ErrShuttingDown = errors.New("server is shutting down")
 
 func (r *Runner) RunAction(ctx context.Context, d *db.DB, logDir, actionID, payload string) (int64, error) {
 	cfg := r.Config()
@@ -340,6 +372,9 @@ func (r *Runner) runCommand(ctx context.Context, def *ActionDef, sl *logmgr.Stre
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// Abort (shutdown) cancels the run too.
+	stopAbort := context.AfterFunc(r.abortCtx, cancel)
+	defer stopAbort()
 
 	cwd := def.Cwd
 	if cwd == "" {
@@ -359,16 +394,32 @@ func (r *Runner) runCommand(ctx context.Context, def *ActionDef, sl *logmgr.Stre
 	}
 	cmd.Stdout = sl.Writer()
 	cmd.Stderr = sl.Writer()
+	// Run in its own process group so cancelling reaches the whole tree
+	// bash spawns, not just bash itself: SIGTERM first, then SIGKILL once
+	// WaitDelay runs out.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = killGrace
 
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start).Milliseconds()
+	if runCtx.Err() != nil && cmd.Process != nil {
+		// Reap stragglers that ignored SIGTERM; ESRCH if none are left.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 
 	var status string
 	exitCode := 0
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[executor] action=%s cmd error: %v\n", actionID, err)
-		if runCtx.Err() == context.DeadlineExceeded {
+		if r.abortCtx.Err() != nil && runCtx.Err() != nil {
+			fmt.Fprintf(sl.Writer(), "[system] interrupted by shutdown\n")
+			status = "INTERRUPTED"
+			exitCode = 130
+		} else if runCtx.Err() == context.DeadlineExceeded {
 			status = "TIMEOUT"
 			exitCode = 124
 		} else {

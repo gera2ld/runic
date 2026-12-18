@@ -120,7 +120,11 @@ type Config struct {
 	DBPath         string                   `yaml:"-"`
 	LogDir         string                   `yaml:"-"`
 	CleanDays      int                      `yaml:"clean_days"`
-	MaxLogNum      int                      `yaml:"max_log_num"`
+	// Seconds to wait for running actions on SIGTERM/SIGINT before
+	// interrupting them. 0 waits until they finish (each is still bounded
+	// by its own timeout).
+	ShutdownTimeout int `yaml:"shutdown_timeout"`
+	MaxLogNum       int `yaml:"max_log_num"`
 	// Patterns (regular expressions, matched case-insensitively against
 	// environment variable names) whose values are redacted in /api/system.
 	// Defaults to the built-in sensitive patterns when unset.
@@ -185,6 +189,15 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10
+	}
+	if cfg.ShutdownTimeout == 0 {
+		if v := os.Getenv("RUNIC_SHUTDOWN_TIMEOUT"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid RUNIC_SHUTDOWN_TIMEOUT %q: must be a non-negative integer", v)
+			}
+			cfg.ShutdownTimeout = n
+		}
 	}
 	if tags, ok := os.LookupEnv("RUNIC_TAGS"); ok && strings.TrimSpace(tags) != "" {
 		cfg.Tags = ParseTags(tags)

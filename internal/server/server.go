@@ -35,7 +35,8 @@ type Server struct {
 	startTime time.Time
 }
 
-func Serve(cfg *config.Config, runner *executor.Runner, d *db.DB, sched *executor.Scheduler) {
+// New builds the HTTP server. The caller runs ListenAndServe and Shutdown.
+func New(cfg *config.Config, runner *executor.Runner, d *db.DB, sched *executor.Scheduler) *http.Server {
 	s := &Server{
 		cfg:       cfg,
 		db:        d,
@@ -46,17 +47,12 @@ func Serve(cfg *config.Config, runner *executor.Runner, d *db.DB, sched *executo
 
 	os.MkdirAll(cfg.LogDir, 0755)
 
-	fmt.Printf("[server] listening on %s:%s\n", cfg.Host, cfg.Port)
-	srv := &http.Server{
+	return &http.Server{
 		Addr:         cfg.Host + ":" + cfg.Port,
 		Handler:      s.handler(),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
-	}
-	if err := srv.ListenAndServe(); err != nil {
-		fmt.Fprintf(os.Stderr, "[server] fatal: %v\n", err)
-		os.Exit(1)
 	}
 }
 
@@ -232,7 +228,7 @@ func (s *Server) handleTriggerAction(w http.ResponseWriter, r *http.Request) {
 
 	historyID, err := s.runner.RunAction(context.Background(), s.db, s.runner.Config().LogDir, id, payload)
 	if err != nil {
-		if errors.Is(err, executor.ErrPaused) {
+		if errors.Is(err, executor.ErrPaused) || errors.Is(err, executor.ErrShuttingDown) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -336,7 +332,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
 	id, err := s.runner.RunAction(r.Context(), s.db, s.runner.Config().LogDir, "@system/clean-logs", "")
 	if err != nil {
-		if errors.Is(err, executor.ErrPaused) {
+		if errors.Is(err, executor.ErrPaused) || errors.Is(err, executor.ErrShuttingDown) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}

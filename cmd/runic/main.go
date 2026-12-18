@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"runic/internal/config"
 	"runic/internal/db"
@@ -76,12 +82,74 @@ func cmdServe(args []string) {
 	}
 	defer database.Close()
 
+	if n, err := database.MarkStaleRunning(); err != nil {
+		fmt.Fprintf(os.Stderr, "[error] failed to clean up stale runs: %v\n", err)
+	} else if n > 0 {
+		fmt.Printf("[runic] marked %d run(s) left over from a previous process as INTERRUPTED\n", n)
+	}
+
+	// Register before starting anything, so an early SIGTERM still drains.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
 	runner := executor.NewRunner(cfg, database)
 	sched := executor.NewScheduler(runner, database, cfg.LogDir)
 	sched.Start()
-	defer sched.Stop()
 
-	server.Serve(cfg, runner, database, sched)
+	srv := server.New(cfg, runner, database, sched)
+	fmt.Printf("[server] listening on %s:%s\n", cfg.Host, cfg.Port)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "[server] fatal: %v\n", err)
+			os.Exit(1)
+		}
+	}()
+
+	sig := <-sigCh
+	shutdown(sig, sigCh, cfg.ShutdownTimeout, runner, sched, srv)
+}
+
+// shutdown stops new runs, waits for in-flight ones (up to timeoutSec, 0 =
+// no limit, or until a second signal), interrupts what is left, then stops
+// the HTTP server. The UI stays up while draining.
+func shutdown(sig os.Signal, sigCh <-chan os.Signal, timeoutSec int, runner *executor.Runner, sched *executor.Scheduler, srv *http.Server) {
+	fmt.Printf("[runic] received %v, waiting for running actions to finish (send again to interrupt them)\n", sig)
+	runner.Close()
+	sched.Stop()
+
+	idle := make(chan struct{})
+	go func() {
+		runner.WaitIdle()
+		close(idle)
+	}()
+
+	var deadline <-chan time.Time
+	if timeoutSec > 0 {
+		deadline = time.After(time.Duration(timeoutSec) * time.Second)
+	}
+	select {
+	case <-idle:
+		fmt.Println("[runic] all actions finished")
+	case <-deadline:
+		fmt.Printf("[runic] shutdown timeout (%ds) reached, interrupting running actions\n", timeoutSec)
+	case s := <-sigCh:
+		fmt.Printf("[runic] received %v again, interrupting running actions\n", s)
+	}
+
+	select {
+	case <-idle:
+	default:
+		runner.Abort()
+		select {
+		case <-idle:
+		case <-time.After(15 * time.Second):
+			fmt.Fprintln(os.Stderr, "[runic] some actions did not stop in time")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(ctx)
 }
 
 func printUsage() {

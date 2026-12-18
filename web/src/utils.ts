@@ -9,6 +9,7 @@ export function statusClass(s: string): string {
         SUCCESS: "text-status-success",
         FAILED: "text-status-failed",
         TIMEOUT: "text-status-timeout",
+        INTERRUPTED: "text-status-timeout",
       } as Record<string, string>
     )[s] || "text-muted"
   );

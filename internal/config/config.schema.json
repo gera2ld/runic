@@ -26,6 +26,11 @@
       "type": "integer",
       "description": "Global action timeout in seconds (per-action timeout overrides this)."
     },
+    "shutdown_timeout": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Seconds to wait for running actions on shutdown (SIGTERM/SIGINT) before interrupting them. 0 (default) waits until they finish."
+    },
     "data_dir": {
       "type": "string",
       "description": "Directory holding runic.db and logs. Relative paths resolve against the config file's directory."

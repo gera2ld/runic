@@ -69,6 +69,20 @@ func (db *DB) InsertHistory(actionID, logPath string) (int64, error) {
 	return res.LastInsertId()
 }
 
+// MarkStaleRunning flips every run still marked RUNNING to INTERRUPTED and
+// returns how many rows changed. Call it at startup, before any run starts:
+// a RUNNING row then can only belong to a previous process that died
+// (crash, SIGKILL, container replaced) before it could record the outcome.
+func (db *DB) MarkStaleRunning() (int64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	res, err := db.Exec("UPDATE history SET status = 'INTERRUPTED' WHERE status = 'RUNNING'")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (db *DB) UpdateHistory(id int64, status string, durationMs int64) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()

@@ -63,6 +63,8 @@ services:
   runic:
     image: ghcr.io/gera2ld/runic:latest
     restart: unless-stopped
+    # Let running actions finish on update/stop; see "Stopping and upgrading".
+    stop_grace_period: 30m
     ports: ["1337:1337"]
     volumes:
       - ~/.runic:/data
@@ -135,7 +137,19 @@ The response reports what happened:
 {"status": "ok", "added": ["b"], "removed": [], "updated": ["a"], "backfilled": []}
 ```
 
-Environment variables `RUNIC_HOST`, `RUNIC_PORT`, and `RUNIC_DATA_DIR` override config values. Set `RUNIC_CONFIG` or pass `--config <path>` to use a different config file.
+## Stopping and upgrading
+
+On `SIGTERM` or `SIGINT` (e.g. `docker stop`, or replacing the container on update), runic shuts down gracefully:
+
+1. New runs are rejected (triggers return `503`) and the scheduler stops. The web UI stays up.
+2. Running actions are allowed to finish.
+3. If `shutdown_timeout` (seconds; `0`, the default, means no limit) runs out or a second signal arrives, the remaining actions are interrupted: their process group gets `SIGTERM`, then `SIGKILL` 5s later, and the run is recorded as `INTERRUPTED`.
+
+Runs that were still `RUNNING` when a previous process died (crash, `SIGKILL`) are marked `INTERRUPTED` at the next startup.
+
+Docker only waits 10 seconds after `SIGTERM` before killing the container. To let long actions finish, raise the grace period to cover your longest action (`stop_grace_period` in compose, `docker stop -t <seconds>`, or your updater's stop-timeout setting). If you also set `shutdown_timeout`, keep it a little below the grace period so runic can record the interruption itself.
+
+Environment variables `RUNIC_HOST`, `RUNIC_PORT`, `RUNIC_DATA_DIR`, and `RUNIC_SHUTDOWN_TIMEOUT` override config values. Set `RUNIC_CONFIG` or pass `--config <path>` to use a different config file.
 
 > [!TIP]
 > Always wrap your `cron` expression in quotes (e.g., `cron: "*/5 * * * *"`) to avoid YAML parsing errors, especially if the expression starts with `*`.

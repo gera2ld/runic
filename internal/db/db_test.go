@@ -33,3 +33,29 @@ func TestGetHistoryByIDs(t *testing.T) {
 		t.Errorf("expected IDs %d, %d; got %d, %d", id3, id1, entries[0].ID, entries[1].ID)
 	}
 }
+
+func TestMarkStaleRunning(t *testing.T) {
+	db, err := Open(t.TempDir() + "/runic.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	stale, _ := db.InsertHistory("a", "log1")
+	done, _ := db.InsertHistory("b", "log2")
+	db.UpdateHistory(done, "SUCCESS", 10)
+
+	n, err := db.MarkStaleRunning()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 row updated, got %d", n)
+	}
+	if e, _ := db.GetHistoryByID(stale); e.Status != "INTERRUPTED" {
+		t.Errorf("stale run: expected INTERRUPTED, got %s", e.Status)
+	}
+	if e, _ := db.GetHistoryByID(done); e.Status != "SUCCESS" {
+		t.Errorf("finished run: expected SUCCESS untouched, got %s", e.Status)
+	}
+}

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -321,5 +322,57 @@ func TestSyncPreservesUnchangedEntries(t *testing.T) {
 	}
 	if _, ok := sched.entries["gone"]; ok {
 		t.Fatal("expected the removed 'gone' entry to be gone")
+	}
+}
+
+func TestCloseAbortInterruptsRuns(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	marker := filepath.Join(root, "child-alive")
+	zero := 0
+	cfg := &config.Config{
+		Timeout: 60,
+		LogDir:  logDir,
+		Actions: map[string]*config.ActionConfig{
+			// A child that ignores SIGTERM must still be gone after Abort.
+			"long": {Command: "(trap '' TERM; sleep 30; touch " + marker + ") & wait", Concurrency: &zero},
+		},
+	}
+	d, err := db.Open(filepath.Join(root, "runic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	runner := NewRunner(cfg, d)
+	hid, err := runner.RunAction(context.Background(), d, logDir, "long", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	runner.Close()
+	runner.Resume() // must not reopen a closed runner
+	if _, err := runner.RunAction(context.Background(), d, logDir, "long", ""); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown after Close, got %v", err)
+	}
+
+	start := time.Now()
+	runner.Abort()
+	runner.WaitIdle()
+	if elapsed := time.Since(start); elapsed > killGrace+3*time.Second {
+		t.Fatalf("abort took %v", elapsed)
+	}
+
+	e, err := d.GetHistoryByID(hid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Status != "INTERRUPTED" {
+		t.Fatalf("expected INTERRUPTED, got %s", e.Status)
+	}
+	out, err := exec.Command("pgrep", "-f", "touch "+marker).Output()
+	if err == nil && len(out) > 0 {
+		t.Fatalf("child process survived abort: %s", out)
 	}
 }
