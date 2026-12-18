@@ -182,8 +182,7 @@ watch(
           <h2 class="text-lg font-semibold mb-3 text-subdued">Script</h2>
           <pre
             class="p-3 sm:p-4 bg-surface border border-line rounded-lg text-xs sm:text-sm text-subdued whitespace-pre-wrap break-words font-mono"
-            >{{ actionDef.command }}</pre
-          >
+            >{{ actionDef.command }}</pre>
         </div>
       </div>
       <div v-else class="text-faint mb-8">Action not found.</div>

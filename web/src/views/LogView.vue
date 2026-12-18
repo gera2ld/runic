@@ -75,8 +75,7 @@ onMounted(() => refresh());
       </div>
       <pre
         class="bg-surface border border-line rounded-lg p-3 sm:p-4 font-mono text-xs text-subdued leading-relaxed overflow-auto max-h-[70vh]"
-        >{{ logContent || "No log content." }}</pre
-      >
+        >{{ logContent || "No log content." }}</pre>
     </template>
   </AppLayout>
 </template>
